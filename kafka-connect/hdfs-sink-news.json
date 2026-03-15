@@ -1,0 +1,25 @@
+{
+  "name": "hdfs3-sink-news",
+  "config": {
+    "connector.class": "io.confluent.connect.hdfs3.Hdfs3SinkConnector",
+    "tasks.max": "1",
+    "topics": "stocks-news",
+    "hdfs.url": "hdfs://namenode:8020",
+    "flush.size": "2",
+    "rotate.interval.ms": "60000",
+    "storage.class": "io.confluent.connect.hdfs3.storage.HdfsStorage",
+    "format.class": "io.confluent.connect.hdfs3.json.JsonFormat",
+    "partitioner.class": "io.confluent.connect.storage.partitioner.TimeBasedPartitioner",
+    "path.format": "'year'=YYYY/'month'=MM/'day'=dd",
+    "partition.duration.ms": "86400000",
+    "timezone": "UTC",
+    "locale": "en_US",
+    "timestamp.extractor": "Wallclock",
+    "topics.dir": "/data/stocks/news",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false",
+    "confluent.topic.bootstrap.servers": "kafka:29092",
+    "confluent.topic.replication.factor": "1"
+  }
+}

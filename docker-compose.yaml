@@ -1,0 +1,299 @@
+version: '3.8'
+
+# ─────────────────────────────────────────────
+#  Shared environment blocks (YAML anchors)
+# ─────────────────────────────────────────────
+x-hadoop-common: &hadoop-common
+  image: apache/hadoop:3.3.6
+  env_file: ./hadoop/hadoop.env
+  networks:
+    - pipeline-net
+
+x-kafka-common: &kafka-common
+  image: confluentinc/cp-kafka:7.8.3
+  networks:
+    - pipeline-net
+
+# ─────────────────────────────────────────────
+#  Services
+# ─────────────────────────────────────────────
+services:
+
+  # ── Kafka (KRaft, single-node) ──────────────
+  kafka:
+    <<: *kafka-common
+    container_name: kafka
+    hostname: kafka
+    ports:
+      - "9092:9092"   # external (host)
+      - "9093:9093"   # KRaft controller
+      - "29092:29092" # internal (container-to-container)
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      CLUSTER_ID: '1L678-9a0b-4c3d-8e9f-123456789abc'
+
+      # Two listeners: one for host access, one for inter-container
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'  # explicit topic init only
+
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # ── Schema Registry ─────────────────────────
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.8.3
+    container_name: schema-registry
+    hostname: schema-registry
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - pipeline-net
+
+  # ── Kafka Connect (with HDFS sink) ──────────
+  kafka-connect:
+    image: confluentinc/cp-kafka-connect:7.8.3
+    container_name: kafka-connect
+    hostname: kafka-connect
+    ports:
+      - "8083:8083"
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:29092
+      CONNECT_REST_PORT: 8083
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_GROUP_ID: pipeline-connect-group
+
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter
+      CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081
+
+      # Install HDFS sink connector on startup
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+    command:
+      - bash
+      - -c
+      - |
+        confluent-hub install --no-prompt confluentinc/kafka-connect-hdfs3:1.1.22
+        /etc/confluent/docker/run
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_started
+      namenode:
+        condition: service_healthy
+    networks:
+      - pipeline-net
+
+  # ── Kafka UI ────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+    depends_on:
+      - kafka
+      - schema-registry
+    networks:
+      - pipeline-net
+
+  # ── Topic initialisation (runs once then exits) ─
+  kafka-init:
+    <<: *kafka-common
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+          --topic stocks-ohlcv \
+          --partitions 5 \
+          --replication-factor 1 \
+          --config retention.ms=604800000   # 7 days
+
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+          --topic stocks-news \
+          --partitions 5 \
+          --replication-factor 1 \
+          --config retention.ms=604800000
+
+        echo "Topics created:"
+        kafka-topics --bootstrap-server kafka:29092 --list
+    restart: "no"
+
+  # ── HDFS NameNode ───────────────────────────
+  namenode:
+    <<: *hadoop-common
+    container_name: namenode
+    hostname: namenode
+    user: root
+    ports:
+      - "9870:9870"   # NameNode Web UI
+      - "8020:8020"   # HDFS RPC
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /hadoop/dfs/name
+        chown -R hadoop:hadoop /hadoop/dfs/name
+        su -s /bin/bash hadoop -c "hdfs namenode -format -nonInteractive && hdfs namenode"
+    volumes:
+      - namenode_data:/hadoop/dfs/name
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+
+  # ── HDFS DataNode ───────────────────────────
+  datanode:
+    <<: *hadoop-common
+    container_name: datanode
+    hostname: datanode
+    user: root
+    ports:
+      - "9864:9864"   # DataNode Web UI
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /hadoop/dfs/data
+        chown -R hadoop:hadoop /hadoop/dfs/data
+        su -s /bin/bash hadoop -c "hdfs datanode"
+    volumes:
+      - datanode_data:/hadoop/dfs/data
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  # ── Spark (master + worker in one compose) ──
+  spark-master:
+    image: apache/spark:3.5.1-python3
+    container_name: spark-master
+    hostname: spark-master
+    ports:
+      - "8090:8080"   # Spark Master UI (host 8090 avoids clash with kafka-ui)
+      - "7077:7077"   # Spark master port
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    networks:
+      - pipeline-net
+
+  spark-worker:
+    image: apache/spark:3.5.1-python3
+    container_name: spark-worker
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_MEMORY: "2g"
+      SPARK_WORKER_CORES: "2"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    depends_on:
+      - spark-master
+    networks:
+      - pipeline-net
+
+  # ── Connector Registration (runs once then exits) ──
+  connect-init:
+    image: python:3.11-slim
+    container_name: connect-init
+    volumes:
+      - ./register_connectors.py:/app/register_connectors.py
+      - ./kafka-connect:/app/kafka-connect
+    working_dir: /app
+    command: >
+      bash -c "pip install requests -q && python register_connectors.py"
+    environment:
+      CONNECT_URL: http://kafka-connect:8083
+    depends_on:
+      - kafka-connect
+    networks:
+      - pipeline-net
+    restart: "no"
+
+  # ── Spark Transform Job (run manually) ─────
+  spark-submit:
+    image: apache/spark:3.5.1-python3
+    container_name: spark-submit
+    volumes:
+      - ./spark/transform.py:/opt/spark/jobs/transform.py
+    command: ["/opt/spark/bin/spark-submit",
+              "--master", "spark://spark-master:7077",
+              "/opt/spark/jobs/transform.py"]
+    depends_on:
+      - spark-master
+      - namenode
+    networks:
+      - pipeline-net
+    profiles:
+      - transform
+
+  # ── Producer (stock price + news streamer) ──
+  producer:
+    build: ./producer
+    container_name: producer
+    env_file:
+      - .env
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - pipeline-net
+
+# ─────────────────────────────────────────────
+#  Volumes
+# ─────────────────────────────────────────────
+volumes:
+  kafka_data:
+  namenode_data:
+  datanode_data:
+
+# ─────────────────────────────────────────────
+#  Network
+# ─────────────────────────────────────────────
+networks:
+  pipeline-net:
+    driver: bridge

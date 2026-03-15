@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+env_kafak/
+ml/env_ml/
+ml/data/
